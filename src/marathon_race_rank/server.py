@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from marathon_race_rank.core import PolicyConflictError
 from marathon_race_rank.distance_tier_spread import RerankCandidateInput
 from marathon_race_rank.lottery_cutoff_decay import RegistrationWindowInput
 from marathon_race_rank.organizer_cap_window import AllocationRequest
@@ -33,6 +34,10 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/races/rerank", "summary": "Execute full ranking pipeline and log audit receipt"},
     {"method": "POST", "path": "/api/v1/races/policy/publish", "summary": "Publish policy edition and invalidate caches"},
     {"method": "POST", "path": "/api/v1/races/policy/rollback", "summary": "Roll back active policy edition"},
+    {"method": "POST", "path": "/api/v1/races/boards/build", "summary": "Build a policy-pinned race leaderboard from the recommendation entry sample"},
+    {"method": "GET", "path": "/api/v1/races/boards", "summary": "List leaderboards with their pinned policy editions"},
+    {"method": "GET", "path": "/api/v1/races/boards/{board_id}", "summary": "Fetch one board and its ordered score rows"},
+    {"method": "POST", "path": "/api/v1/races/boards/request", "summary": "Adjudicate board delivery under emergency rollback (serve/fallback/recompute)"},
     {"method": "GET", "path": "/api/v1/races/logs", "summary": "Inspect recent rerank runs and version events"},
 )
 
@@ -171,6 +176,7 @@ class MarathonAPIRouter:
                 out = self.pipeline.publish_policy_edition(
                     edition_id=str(body["edition_id"]),
                     updates=dict(body.get("updates", {})),
+                    base_edition_id=body.get("base_edition_id"),
                 )
                 return HTTPStatus.OK, out
 
@@ -178,9 +184,52 @@ class MarathonAPIRouter:
                 out = self.pipeline.rollback_policy_edition(target_edition_id=str(body["edition_id"]))
                 return HTTPStatus.OK, out
 
+            if verb == "POST" and path == "/api/v1/races/boards/build":
+                runner = runner_from_dict(body["runner"])
+                candidates = [candidate_from_dict(c) for c in body.get("candidates", [])]
+                rules = rules_from_dicts(body.get("rules"))
+                out = self.pipeline.build_race_board(
+                    runner=runner,
+                    candidates=candidates,
+                    now_utc=str(body["now_utc"]),
+                    top_k=int(body.get("top_k", 8)),
+                    rules=rules,
+                    relevance_map=body.get("relevance_map"),
+                    scope_key=body.get("scope_key"),
+                    pinned_edition_id=body.get("pinned_edition_id"),
+                )
+                return HTTPStatus.OK, out
+
+            if verb == "GET" and path == "/api/v1/races/boards":
+                boards = self.pipeline.list_race_boards(
+                    scope_key=query.get("scope_key", [None])[0],
+                    policy_edition=query.get("policy_edition", [None])[0],
+                    include_rows=query.get("include_rows", ["true"])[0].lower() != "false",
+                    limit=int(query.get("limit", ["50"])[0]),
+                )
+                return HTTPStatus.OK, {"boards": boards}
+
+            if verb == "POST" and path == "/api/v1/races/boards/request":
+                out = self.pipeline.request_race_board(board_id=str(body["board_id"]))
+                return HTTPStatus.OK, out
+
+            if verb == "GET" and path.startswith("/api/v1/races/boards/"):
+                board_id = path.rsplit("/", 1)[-1]
+                board = self.pipeline.get_race_board(board_id)
+                if board is None:
+                    return HTTPStatus.NOT_FOUND, {"error": "BOARD_NOT_FOUND", "board_id": board_id}
+                return HTTPStatus.OK, board
+
             return HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": path, "method": verb}
         except KeyError as exc:
             return HTTPStatus.BAD_REQUEST, {"error": "MISSING_FIELD", "detail": str(exc)}
+        except PolicyConflictError as exc:
+            return HTTPStatus.CONFLICT, {
+                "error": "POLICY_CONFLICT",
+                "detail": str(exc),
+                "expected_edition_id": exc.expected_edition_id,
+                "actual_edition_id": exc.actual_edition_id,
+            }
         except ValueError as exc:
             return HTTPStatus.BAD_REQUEST, {"error": "VALIDATION_ERROR", "detail": str(exc)}
 

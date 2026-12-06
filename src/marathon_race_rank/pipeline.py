@@ -29,6 +29,15 @@ from marathon_race_rank.pace_utility_scorer import (
     RaceCandidate,
     RunnerProfile,
 )
+from marathon_race_rank.race_leaderboard import (
+    BoardScoreRecord,
+    RaceLeaderboardService,
+    assert_board_pins_single_edition,
+    compute_sample_fingerprint,
+    snapshot_from_active,
+    snapshot_from_edition,
+)
+from marathon_race_rank.race_leaderboard.contracts import PolicySnapshot
 from marathon_race_rank.race_rank_versioner import RaceRankVersionerService
 from marathon_race_rank.runner_fatigue_guard import (
     FatigueFusionInput,
@@ -108,12 +117,16 @@ class MarathonRankingPipeline:
         self.cap_service = OrganizerCapService(store=self.store)
         self.fatigue_service = RunnerFatigueService(store=self.store)
         self.log_service = MarathonRerankLogService(store=self.store)
+        self.leaderboard_service = RaceLeaderboardService(store=self.store)
+        # scope_key -> exact sample inputs, enabling on-demand single-board recompute after rollback.
+        self._board_inputs: dict[str, tuple[Any, ...]] = {}
         self.versioner_service = RaceRankVersionerService(
             store=self.store,
             cutoff_service=self.cutoff_service,
             spread_service=self.spread_service,
             cap_service=self.cap_service,
             log_service=self.log_service,
+            leaderboard_service=self.leaderboard_service,
         )
 
     def rank_races(
@@ -125,14 +138,20 @@ class MarathonRankingPipeline:
         rules: Sequence[PriorityRule] | None = None,
         relevance_map: dict[str, float] | None = None,
         run_id: str | None = None,
+        pinned_snapshot: PolicySnapshot | None = None,
     ) -> dict[str, Any]:
-        """Execute full ranking and diversification pipeline for a runner and candidate set."""
-        active = self.store.get_active_policy() or {"edition_id": "ed-default", "config_hash": "0"}
-        edition_id = str(active["edition_id"])
-        config_hash = str(active["config_hash"])
+        """Execute full ranking and diversification pipeline for a runner and candidate set.
+
+        When ``pinned_snapshot`` is None the active policy edition is captured *once* up front;
+        every downstream stage (pace calibration, cutoff urgency, fatigue fusion, tier spread,
+        quotas) then reads that immutable snapshot, so a publish/rollback landing mid-computation
+        cannot mix parameters or stamps across editions.
+        """
+        snapshot = pinned_snapshot or snapshot_from_active(self.store)
+        edition_id, config_hash = snapshot.stamp()
         actual_run_id = run_id or f"run-{uuid.uuid4().hex[:10]}"
 
-        pace_results = self.pace_service.score_batch(runner, candidates)
+        pace_results = self.pace_service.score_batch(runner, candidates, pinned_snapshot=snapshot)
         pace_by_id = {res.race_id: res for res in pace_results}
 
         in_dist_cands = [c for c in candidates if not pace_by_id[c.race_id].ood_rejected]
@@ -146,7 +165,9 @@ class MarathonRankingPipeline:
             )
             for c in in_dist_cands
         ]
-        cutoff_results = self.cutoff_service.score_cutoffs(windows, now_utc=now_utc)
+        cutoff_results = self.cutoff_service.score_cutoffs(
+            windows, now_utc=now_utc, pinned_snapshot=snapshot
+        )
         cutoff_by_id = {res.race_id: res for res in cutoff_results}
 
         open_cands = [
@@ -160,7 +181,9 @@ class MarathonRankingPipeline:
             if cutoff_by_id[c.race_id].window_status != WindowStatus.OPEN
         ]
 
-        quota_plan = self.cap_service.allocate_tier_quotas(total_slots=top_k, rules=rules)
+        quota_plan = self.cap_service.allocate_tier_quotas(
+            total_slots=top_k, rules=rules, pinned_snapshot=snapshot
+        )
         org_caps, _ = self.cap_service.resolve_organizer_caps(rules=rules)
 
         fusion_inputs = [
@@ -175,7 +198,7 @@ class MarathonRankingPipeline:
             )
             for c in open_cands
         ]
-        debiased_results = self.fatigue_service.fuse_and_penalize(fusion_inputs)
+        debiased_results = self.fatigue_service.fuse_and_penalize(fusion_inputs, pinned_snapshot=snapshot)
         debiased_by_id = {res.race_id: res for res in debiased_results}
 
         spread_inputs: list[RerankCandidateInput] = []
@@ -209,7 +232,21 @@ class MarathonRankingPipeline:
             top_k=top_k,
             tier_quotas=quota_plan.allocated,
             organizer_caps=org_caps,
+            pinned_snapshot=snapshot,
         )
+
+        # Hard invariant: every stage result must carry the same policy stamp as the snapshot.
+        stage_stamps = {
+            *(r.policy_version for r in cutoff_results),
+            *(item.policy_version for item in diversified),
+            quota_plan.policy_version,
+        }
+        expected_label = snapshot.stamp_label()
+        if stage_stamps and stage_stamps != {expected_label}:
+            raise ValueError(
+                f"Mixed policy editions inside one ranking run: {sorted(stage_stamps)} "
+                f"expected only {expected_label}"
+            )
 
         ranked_ids = [item.race_id for item in diversified]
         ranked_vecs = [feat_vecs_by_id[rid] for rid in ranked_ids]
@@ -239,6 +276,7 @@ class MarathonRankingPipeline:
         )
 
         ranked_slate = []
+        board_rows: list[BoardScoreRecord] = []
         for item in diversified:
             cand = cand_by_id[item.race_id]
             ranked_slate.append(
@@ -258,8 +296,25 @@ class MarathonRankingPipeline:
                     "urgency_boost": round(cutoff_by_id[cand.race_id].urgency_boost, 6),
                     "ips_weight": round(debiased_by_id[cand.race_id].ips_weight, 4),
                     "fatigue_penalty": round(debiased_by_id[cand.race_id].fatigue_penalty, 4),
+                    "policy_edition": edition_id,
+                    "config_hash": config_hash,
                 }
             )
+            board_rows.append(
+                BoardScoreRecord(
+                    board_id="",  # filled in build_race_board once the id is minted
+                    rank_position=item.rank_position,
+                    race_id=cand.race_id,
+                    distance_tier=cand.distance_tier,
+                    pace_score=float(pace_by_id[cand.race_id].calibrated_prob),
+                    urgency_score=float(cutoff_by_id[cand.race_id].normalized_urgency),
+                    fatigue_score=float(debiased_by_id[cand.race_id].fatigue_penalty),
+                    fused_score=float(debiased_by_id[cand.race_id].fused_score),
+                    policy_edition=edition_id,
+                    config_hash=config_hash,
+                )
+            )
+        assert_board_pins_single_edition(board_rows, snapshot)
 
         return {
             "run_id": actual_run_id,
@@ -267,15 +322,131 @@ class MarathonRankingPipeline:
             "policy_edition": edition_id,
             "config_hash": config_hash,
             "ranked_races": ranked_slate,
+            "board_rows": [row.to_dict() for row in board_rows],
             "tier_quotas": quota_plan.to_dict(),
             "filtered_ood": ood_rejected,
             "filtered_windows": closed_or_upcoming,
             "metrics": metrics.to_dict(),
         }
 
-    def publish_policy_edition(self, edition_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+    # ------------------------------------------------------------------
+    # Policy-pinned race leaderboards (registration recommendation entry)
+    # ------------------------------------------------------------------
+
+    def build_race_board(
+        self,
+        runner: RunnerProfile,
+        candidates: Sequence[RaceCandidate],
+        now_utc: str,
+        top_k: int = 8,
+        rules: Sequence[PriorityRule] | None = None,
+        relevance_map: dict[str, float] | None = None,
+        scope_key: str | None = None,
+        pinned_edition_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Open a board, run the fully pinned pipeline against one edition, and persist it."""
+        snapshot = (
+            snapshot_from_edition(self.store, pinned_edition_id)
+            if pinned_edition_id is not None
+            else snapshot_from_active(self.store)
+        )
+        scope = scope_key or f"runner:{runner.runner_id}"
+        fingerprint = compute_sample_fingerprint(
+            runner=runner.__dict__,
+            candidates=[c.__dict__ for c in candidates],
+            now_utc=now_utc,
+            top_k=top_k,
+        )
+        # Remember the exact sample so a later on-demand recompute uses an identical input.
+        self._board_inputs[scope] = (runner, list(candidates), now_utc, top_k, rules, relevance_map)
+
+        board_id = self.leaderboard_service.open_board(scope, snapshot, fingerprint)
+        result = self.rank_races(
+            runner=runner,
+            candidates=candidates,
+            now_utc=now_utc,
+            top_k=top_k,
+            rules=rules,
+            relevance_map=relevance_map,
+            pinned_snapshot=snapshot,
+        )
+        rows = [
+            BoardScoreRecord(
+                board_id=board_id,
+                rank_position=int(r["rank_position"]),
+                race_id=str(r["race_id"]),
+                distance_tier=str(r["distance_tier"]),
+                pace_score=float(r["pace_score"]),
+                urgency_score=float(r["urgency_score"]),
+                fatigue_score=float(r["fatigue_score"]),
+                fused_score=float(r["fused_score"]),
+                policy_edition=snapshot.edition_id,
+                config_hash=snapshot.config_hash,
+            )
+            for r in result["board_rows"]
+        ]
+        board = self.leaderboard_service.finalize_board(board_id, rows)
+        return {
+            "board": board.to_dict(),
+            "run_id": result["run_id"],
+            "metrics": result["metrics"],
+            "sample_fingerprint": fingerprint,
+        }
+
+    def request_race_board(self, board_id: str) -> dict[str, Any]:
+        """Deliver a board under rollback-adjudication rules, recomputing only when no fallback exists."""
+        def _recompute(scope_key: str, _fingerprint: str):
+            cached = self._board_inputs.get(scope_key)
+            if cached is None:
+                return None
+            runner, cand_list, now_utc, top_k, rules, relevance_map = cached
+            out = self.build_race_board(
+                runner=runner,
+                candidates=cand_list,
+                now_utc=now_utc,
+                top_k=top_k,
+                rules=rules,
+                relevance_map=relevance_map,
+                scope_key=scope_key,
+            )
+            return self.leaderboard_service.get_board(out["board"]["board_id"])
+
+        return self.leaderboard_service.request_board(board_id, recompute_callback=_recompute)
+
+    def list_race_boards(
+        self,
+        scope_key: str | None = None,
+        policy_edition: str | None = None,
+        include_rows: bool = True,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """List boards; each board and row exposes the exact policy edition that produced it."""
+        return [
+            board.to_dict(include_rows=include_rows)
+            for board in self.leaderboard_service.list_boards(
+                scope_key=scope_key,
+                policy_edition=policy_edition,
+                include_rows=include_rows,
+                limit=limit,
+            )
+        ]
+
+    def get_race_board(self, board_id: str) -> dict[str, Any] | None:
+        board = self.leaderboard_service.get_board(board_id)
+        return board.to_dict() if board is not None else None
+
+    def publish_policy_edition(
+        self,
+        edition_id: str,
+        updates: dict[str, Any],
+        base_edition_id: str | None = None,
+    ) -> dict[str, Any]:
         """Publish a new policy edition and return cross-module invalidation receipt."""
-        res = self.versioner_service.publish_policy(edition_id=edition_id, policy_updates=updates)
+        res = self.versioner_service.publish_policy(
+            edition_id=edition_id,
+            policy_updates=updates,
+            base_edition_id=base_edition_id,
+        )
         return res.to_dict()
 
     def rollback_policy_edition(self, target_edition_id: str) -> dict[str, Any]:

@@ -7,7 +7,12 @@ import json
 from pathlib import Path
 from typing import Any, Sequence
 
-from marathon_race_rank.pipeline import MarathonRankingPipeline
+from marathon_race_rank.pipeline import (
+    MarathonRankingPipeline,
+    candidate_from_dict,
+    rules_from_dicts,
+    runner_from_dict,
+)
 
 
 def _default_sample_dir() -> Path:
@@ -40,6 +45,20 @@ def build_parser() -> argparse.ArgumentParser:
     rb_cmd = sub.add_parser("rollback", help="Roll back to a previously saved policy edition.")
     rb_cmd.add_argument("--edition-id", required=True, help="Target edition identifier.")
 
+    board_cmd = sub.add_parser("board", help="Build a policy-pinned race leaderboard from a sample.")
+    board_cmd.add_argument("--sample-file", default=None, help="Override sample JSON path.")
+    board_cmd.add_argument("--top-k", type=int, default=8, help="Number of final ranked races.")
+    board_cmd.add_argument("--scope-key", default=None, help="Stable board scope (default: runner id).")
+    board_cmd.add_argument("--edition-id", default=None, help="Pin computation to a specific edition.")
+
+    boards_cmd = sub.add_parser("boards", help="List leaderboards and their pinned policy editions.")
+    boards_cmd.add_argument("--scope-key", default=None, help="Filter by board scope.")
+    boards_cmd.add_argument("--edition-id", default=None, help="Filter by policy edition.")
+    boards_cmd.add_argument("--limit", type=int, default=20, help="Maximum boards to list.")
+
+    request_cmd = sub.add_parser("request-board", help="Adjudicate delivery of one board after rollback.")
+    request_cmd.add_argument("--board-id", required=True, help="Board identifier being requested.")
+
     insp_cmd = sub.add_parser("inspect", help="Inspect active policy edition and recent audit logs.")
     insp_cmd.add_argument("--limit", type=int, default=10, help="Number of recent log entries.")
     return parser
@@ -62,8 +81,8 @@ def run_cli(argv: Sequence[str] | None = None) -> dict[str, Any]:
         for scenario in payload.get("scenarios", []):
             name = str(scenario["scenario_id"])
             tmp_res = pipeline.rank_races(
-                runner=_runner_from_scenario(scenario["runner"]),
-                candidates=_candidates_from_scenario(scenario["candidates"]),
+                runner=runner_from_dict(scenario["runner"]),
+                candidates=[candidate_from_dict(c) for c in scenario["candidates"]],
                 now_utc=str(scenario["now_utc"]),
                 top_k=int(scenario.get("top_k", 6)),
                 relevance_map=scenario.get("relevance_map"),
@@ -90,6 +109,33 @@ def run_cli(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if args.command == "rollback":
         return pipeline.rollback_policy_edition(target_edition_id=args.edition_id)
 
+    if args.command == "board":
+        sample_path = Path(args.sample_file) if args.sample_file else sample_dir / "city_races_standard.json"
+        payload = json.loads(sample_path.read_text(encoding="utf-8"))
+        return pipeline.build_race_board(
+            runner=runner_from_dict(payload["runner"]),
+            candidates=[candidate_from_dict(c) for c in payload.get("candidates", [])],
+            now_utc=str(payload["now_utc"]),
+            top_k=int(payload.get("top_k", args.top_k)),
+            rules=rules_from_dicts(payload.get("rules")),
+            relevance_map=payload.get("relevance_map"),
+            scope_key=args.scope_key,
+            pinned_edition_id=args.edition_id,
+        )
+
+    if args.command == "boards":
+        return {
+            "boards": pipeline.list_race_boards(
+                scope_key=args.scope_key,
+                policy_edition=args.edition_id,
+                include_rows=True,
+                limit=args.limit,
+            )
+        }
+
+    if args.command == "request-board":
+        return pipeline.request_race_board(board_id=args.board_id)
+
     if args.command == "inspect":
         return {
             "active_policy": pipeline.store.get_active_policy(),
@@ -99,18 +145,6 @@ def run_cli(argv: Sequence[str] | None = None) -> dict[str, Any]:
         }
 
     raise ValueError(f"Unsupported command: {args.command}")
-
-
-def _runner_from_scenario(raw: dict[str, Any]):
-    from marathon_race_rank.pipeline import runner_from_dict
-
-    return runner_from_dict(raw)
-
-
-def _candidates_from_scenario(items: Sequence[dict[str, Any]]):
-    from marathon_race_rank.pipeline import candidate_from_dict
-
-    return [candidate_from_dict(item) for item in items]
 
 
 def main(argv: Sequence[str] | None = None) -> int:

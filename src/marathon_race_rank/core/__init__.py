@@ -2,6 +2,7 @@
 
 from marathon_race_rank.core.race_sqlite import (
     DEFAULT_POLICY,
+    PolicyConflictError,
     RaceSQLiteStore,
     atomic_write_json,
     compute_config_hash,
@@ -13,6 +14,7 @@ from marathon_race_rank.core.race_sqlite import (
 
 __all__ = [
     "DEFAULT_POLICY",
+    "PolicyConflictError",
     "RaceSQLiteStore",
     "atomic_write_json",
     "compute_config_hash",

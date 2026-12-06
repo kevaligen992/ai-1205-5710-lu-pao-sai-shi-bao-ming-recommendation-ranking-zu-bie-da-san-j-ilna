@@ -11,6 +11,17 @@ from marathon_race_rank.distance_tier_spread.contracts import (
     RerankCandidateInput,
 )
 from marathon_race_rank.distance_tier_spread.sliding_diversifier import sliding_window_mmr_rerank
+from marathon_race_rank.race_leaderboard.contracts import PolicySnapshot
+
+
+def diversification_config_from_snapshot(snapshot: PolicySnapshot) -> DiversificationConfig:
+    """Build DiversificationConfig exclusively from one pinned policy edition payload."""
+    payload = snapshot.payload
+    return DiversificationConfig(
+        window_size=int(payload.get("sliding_window_size", 4)),
+        max_per_tier_in_window=int(payload.get("max_per_tier_in_window", 2)),
+        mmr_lambda=float(payload.get("mmr_lambda", 0.68)),
+    )
 
 
 class DistanceTierSpreadService:
@@ -72,12 +83,22 @@ class DistanceTierSpreadService:
         top_k: int = 10,
         tier_quotas: dict[str, int] | None = None,
         organizer_caps: dict[str, int] | None = None,
+        pinned_snapshot: PolicySnapshot | None = None,
     ) -> list[DiversifiedItem]:
-        """Diversify candidates with policy-version caching and sliding-window spread."""
+        """Diversify candidates with policy-version caching and sliding-window spread.
+
+        A supplied ``pinned_snapshot`` bypasses the mutable active policy and shared cache so a
+        board build keeps one MMR configuration from start to finish.
+        """
         if not candidates or top_k <= 0:
             return []
-        self.sync_policy_from_store()
-        edition_id, config_hash = self._active_stamp
+        if pinned_snapshot is None:
+            self.sync_policy_from_store()
+            edition_id, config_hash = self._active_stamp
+            config = self.config
+        else:
+            edition_id, config_hash = pinned_snapshot.stamp()
+            config = diversification_config_from_snapshot(pinned_snapshot)
         sig = compute_config_hash(
             {
                 "ids": [(c.race_id, round(c.base_score, 6), c.distance_tier) for c in candidates],
@@ -86,15 +107,16 @@ class DistanceTierSpreadService:
             }
         )
         cache_key = (edition_id, config_hash, top_k, sig)
-        if cache_key in self._cache:
+        if pinned_snapshot is None and cache_key in self._cache:
             return list(self._cache[cache_key])
         items = sliding_window_mmr_rerank(
             candidates=candidates,
             top_k=top_k,
-            config=self.config,
+            config=config,
             tier_quotas=tier_quotas,
             organizer_caps=organizer_caps,
             policy_version=f"{edition_id}:{config_hash}",
         )
-        self._cache[cache_key] = list(items)
+        if pinned_snapshot is None:
+            self._cache[cache_key] = list(items)
         return items

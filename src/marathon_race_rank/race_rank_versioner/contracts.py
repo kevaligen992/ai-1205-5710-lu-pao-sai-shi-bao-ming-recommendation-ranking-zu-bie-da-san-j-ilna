@@ -38,6 +38,9 @@ class VersionPublishResult:
     invalidated_modules: tuple[str, ...]
     dag_order: tuple[str, ...]
     audit_event_id: str
+    conflict_rebased: bool = False
+    base_edition_id: str | None = None
+    concurrent_edition_id: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -47,4 +50,7 @@ class VersionPublishResult:
             "invalidated_modules": list(self.invalidated_modules),
             "dag_order": list(self.dag_order),
             "audit_event_id": self.audit_event_id,
+            "conflict_rebased": self.conflict_rebased,
+            "base_edition_id": self.base_edition_id,
+            "concurrent_edition_id": self.concurrent_edition_id,
         }

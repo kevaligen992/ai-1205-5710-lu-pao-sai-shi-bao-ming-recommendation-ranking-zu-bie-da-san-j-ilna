@@ -14,6 +14,7 @@ from marathon_race_rank.organizer_cap_window.quota_allocator import (
     hamilton_largest_remainder,
     resolve_rule_conflicts,
 )
+from marathon_race_rank.race_leaderboard.contracts import PolicySnapshot
 
 
 class OrganizerCapService:
@@ -105,16 +106,35 @@ class OrganizerCapService:
         request: AllocationRequest | None = None,
         total_slots: int = 10,
         rules: Sequence[PriorityRule] | None = None,
+        pinned_snapshot: PolicySnapshot | None = None,
     ) -> QuotaAllocationResult:
-        """Allocate conserved distance-tier quotas and resolve organizer priority conflicts."""
-        self.sync_policy_from_store()
+        """Allocate conserved distance-tier quotas and resolve organizer priority conflicts.
+
+        A supplied ``pinned_snapshot`` sources weights/caps from that exact edition and bypasses
+        the shared mutable cache.
+        """
+        if pinned_snapshot is None:
+            self.sync_policy_from_store()
+            tier_weights = dict(self._tier_weights)
+            tier_caps = dict(self._tier_caps)
+            edition_id, config_hash = self._active_stamp
+        else:
+            payload = pinned_snapshot.payload
+            tier_weights = {
+                str(k): float(v)
+                for k, v in payload.get("tier_weights", self._tier_weights).items()
+            }
+            tier_caps = {
+                str(k): int(v)
+                for k, v in payload.get("tier_caps", self._tier_caps).items()
+            }
+            edition_id, config_hash = pinned_snapshot.stamp()
         req = request or AllocationRequest(
             total_slots=total_slots,
-            weights=dict(self._tier_weights),
-            caps=dict(self._tier_caps),
+            weights=tier_weights,
+            caps=tier_caps,
         )
         active_rules = list(rules) if rules is not None else list(self._default_rules)
-        edition_id, config_hash = self._active_stamp
         sig = compute_config_hash(
             {
                 "total_slots": req.total_slots,
@@ -125,7 +145,7 @@ class OrganizerCapService:
             }
         )
         cache_key = (edition_id, config_hash, sig)
-        if cache_key in self._cache:
+        if pinned_snapshot is None and cache_key in self._cache:
             return self._cache[cache_key]
 
         winners, conflicts = resolve_rule_conflicts(active_rules)
@@ -148,5 +168,6 @@ class OrganizerCapService:
             rule_conflicts=conflicts,
             policy_version=f"{edition_id}:{config_hash}",
         )
-        self._cache[cache_key] = result
+        if pinned_snapshot is None:
+            self._cache[cache_key] = result
         return result

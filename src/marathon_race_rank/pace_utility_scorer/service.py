@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
 from marathon_race_rank.pace_utility_scorer.contracts import (
     CalibrationReport,
@@ -19,6 +19,9 @@ from marathon_race_rank.pace_utility_scorer.utility_model import (
     stabilized_softmax,
 )
 
+if TYPE_CHECKING:
+    from marathon_race_rank.race_leaderboard.contracts import PolicySnapshot
+
 
 class PaceUtilityService:
     """Scores in-distribution races using calibrated softmax and rejects OOD events."""
@@ -33,10 +36,25 @@ class PaceUtilityService:
         candidates: Sequence[RaceCandidate],
         temperature: float | None = None,
         raw_logit_overrides: dict[str, float] | None = None,
+        pinned_snapshot: "PolicySnapshot | None" = None,
     ) -> list[PaceScoreResult]:
-        """Score a batch of race candidates with temperature scaling and OOD filtering."""
+        """Score a batch of race candidates with temperature scaling and OOD filtering.
+
+        A supplied ``pinned_snapshot`` sources the calibration temperature and OOD energy
+        threshold from one pinned policy edition so pace scoring cannot drift across editions
+        mid-board.
+        """
         if not candidates:
             return []
+        if pinned_snapshot is not None:
+            payload = pinned_snapshot.payload
+            ood_threshold = float(payload.get("ood_energy_threshold", self.ood_energy_threshold))
+            if temperature is None:
+                temperature = float(
+                    payload.get("calibration_temperature", runner.calibration_temperature or self.default_temperature)
+                )
+        else:
+            ood_threshold = self.ood_energy_threshold
         temp = float(temperature if temperature is not None else runner.calibration_temperature or self.default_temperature)
         overrides = raw_logit_overrides or {}
 
@@ -46,7 +64,7 @@ class PaceUtilityService:
 
         for idx, cand in enumerate(candidates):
             ood_flag, ood_reason, ood_energy = detect_ood_candidate(
-                cand, runner, energy_threshold=self.ood_energy_threshold
+                cand, runner, energy_threshold=ood_threshold
             )
             if cand.race_id in overrides:
                 raw_logit = float(overrides[cand.race_id])

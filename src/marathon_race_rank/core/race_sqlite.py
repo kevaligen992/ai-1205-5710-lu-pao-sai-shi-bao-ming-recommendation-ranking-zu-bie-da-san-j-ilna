@@ -11,7 +11,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 
 DEFAULT_POLICY: dict[str, Any] = {
@@ -132,6 +132,18 @@ def load_policy_config(path: str | Path | None = None) -> dict[str, Any]:
     return merged
 
 
+class PolicyConflictError(RuntimeError):
+    """Raised when an optimistic-concurrency publish detects a concurrent policy commit."""
+
+    def __init__(self, expected_edition_id: str, actual_edition_id: str) -> None:
+        self.expected_edition_id = expected_edition_id
+        self.actual_edition_id = actual_edition_id
+        super().__init__(
+            f"Policy moved from base edition '{expected_edition_id}' to '{actual_edition_id}'; "
+            "caller must rebase its updates onto the new active edition."
+        )
+
+
 class RaceSQLiteStore:
     """SQLite WAL persistence for policy editions, cache epochs, and rerank audit logs."""
 
@@ -165,6 +177,7 @@ class RaceSQLiteStore:
                     config_hash TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
                     is_active INTEGER NOT NULL DEFAULT 0,
+                    is_valid INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS cache_epochs (
@@ -191,8 +204,46 @@ class RaceSQLiteStore:
                     detail_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS race_boards (
+                    board_id TEXT PRIMARY KEY,
+                    scope_key TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    policy_edition TEXT NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    edition_valid INTEGER NOT NULL DEFAULT 1,
+                    delivery_verdict TEXT NOT NULL DEFAULT 'SERVE',
+                    sample_fingerprint TEXT NOT NULL,
+                    replaced_by_board_id TEXT,
+                    adjudication_reason TEXT,
+                    created_at TEXT NOT NULL,
+                    finalized_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS race_board_rows (
+                    board_id TEXT NOT NULL,
+                    rank_position INTEGER NOT NULL,
+                    race_id TEXT NOT NULL,
+                    distance_tier TEXT NOT NULL,
+                    pace_score REAL NOT NULL,
+                    urgency_score REAL NOT NULL,
+                    fatigue_score REAL NOT NULL,
+                    fused_score REAL NOT NULL,
+                    policy_edition TEXT NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    PRIMARY KEY (board_id, rank_position)
+                );
+                CREATE INDEX IF NOT EXISTS idx_race_boards_scope ON race_boards(scope_key, created_at);
+                CREATE INDEX IF NOT EXISTS idx_race_boards_edition ON race_boards(policy_edition);
                 """
             )
+            # Migrate databases created before edition-validity / board adjudication existed.
+            existing_cols = {row["name"] for row in conn.execute("PRAGMA table_info(policy_versions);").fetchall()}
+            if "is_valid" not in existing_cols:
+                conn.execute("ALTER TABLE policy_versions ADD COLUMN is_valid INTEGER NOT NULL DEFAULT 1;")
+            board_cols = {row["name"] for row in conn.execute("PRAGMA table_info(race_boards);").fetchall()}
+            if board_cols and "adjudication_reason" not in board_cols:
+                conn.execute("ALTER TABLE race_boards ADD COLUMN adjudication_reason TEXT;")
+            if board_cols and "replaced_by_board_id" not in board_cols:
+                conn.execute("ALTER TABLE race_boards ADD COLUMN replaced_by_board_id TEXT;")
 
     def ensure_initial_policy(self, policy: dict[str, Any]) -> tuple[str, str]:
         """Seed the active policy edition if no edition is active yet."""
@@ -221,12 +272,13 @@ class RaceSQLiteStore:
                     conn.execute("UPDATE policy_versions SET is_active = 0 WHERE is_active = 1;")
                 conn.execute(
                     """
-                    INSERT INTO policy_versions(edition_id, config_hash, payload_json, is_active, created_at)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO policy_versions(edition_id, config_hash, payload_json, is_active, is_valid, created_at)
+                    VALUES (?, ?, ?, ?, 1, ?)
                     ON CONFLICT(edition_id) DO UPDATE SET
                         config_hash = excluded.config_hash,
                         payload_json = excluded.payload_json,
                         is_active = excluded.is_active,
+                        is_valid = excluded.is_valid,
                         created_at = excluded.created_at
                     """,
                     (edition_id, config_hash, encoded, 1 if activate else 0, now_ts),
@@ -236,6 +288,81 @@ class RaceSQLiteStore:
                 conn.execute("ROLLBACK;")
                 raise
         return edition_id, config_hash
+
+    def save_policy_edition_if_active(
+        self,
+        edition_id: str,
+        payload: dict[str, Any],
+        expected_active_edition: str,
+    ) -> tuple[str, str, str]:
+        """Optimistic-concurrency commit: succeed only when the active edition still matches the base.
+
+        Two publishes racing against the same base edition serialize inside one BEGIN IMMEDIATE
+        transaction. The loser sees that the active edition moved and raises PolicyConflictError
+        instead of silently overwriting the winner's accepted changes, so the caller can rebase.
+        Returns ``(edition_id, config_hash, previous_edition_id)`` on success.
+        """
+        normalized = dict(payload)
+        normalized["edition_id"] = edition_id
+        config_hash = compute_config_hash(normalized)
+        encoded = json.dumps(normalized, sort_keys=True, ensure_ascii=False)
+        now_ts = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                row = conn.execute(
+                    "SELECT edition_id FROM policy_versions WHERE is_active = 1 LIMIT 1"
+                ).fetchone()
+                current_active = str(row["edition_id"]) if row is not None else None
+                if current_active != expected_active_edition:
+                    conn.execute("ROLLBACK;")
+                    raise PolicyConflictError(expected_active_edition, str(current_active))
+                conn.execute("UPDATE policy_versions SET is_active = 0 WHERE is_active = 1;")
+                conn.execute(
+                    """
+                    INSERT INTO policy_versions(edition_id, config_hash, payload_json, is_active, is_valid, created_at)
+                    VALUES (?, ?, ?, 1, 1, ?)
+                    ON CONFLICT(edition_id) DO UPDATE SET
+                        config_hash = excluded.config_hash,
+                        payload_json = excluded.payload_json,
+                        is_active = 1,
+                        is_valid = 1,
+                        created_at = excluded.created_at
+                    """,
+                    (edition_id, config_hash, encoded, now_ts),
+                )
+                conn.execute("COMMIT;")
+            except PolicyConflictError:
+                raise
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+        return edition_id, config_hash, str(expected_active_edition)
+
+    def set_edition_validity(self, edition_id: str, is_valid: bool) -> None:
+        """Mark a policy edition valid/invalid. Invalidated editions poison every board pinned to them."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE policy_versions SET is_valid = ? WHERE edition_id = ?;",
+                (1 if is_valid else 0, edition_id),
+            )
+
+    def is_edition_valid(self, edition_id: str) -> bool:
+        """Return whether a stored policy edition is still valid (not invalidated by a rollback)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT is_valid FROM policy_versions WHERE edition_id = ?;",
+                (edition_id,),
+            ).fetchone()
+        return bool(row["is_valid"]) if row is not None else False
+
+    def list_board_editions(self) -> list[str]:
+        """Distinct policy editions currently pinned by at least one leaderboard build."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT policy_edition FROM race_boards ORDER BY policy_edition;"
+            ).fetchall()
+        return [str(r["policy_edition"]) for r in rows]
 
     def activate_policy_edition(self, edition_id: str) -> dict[str, Any]:
         """Switch active policy to an already-stored edition."""
@@ -250,7 +377,7 @@ class RaceSQLiteStore:
                     conn.execute("ROLLBACK;")
                     raise KeyError(f"Unknown policy edition_id: {edition_id}")
                 conn.execute("UPDATE policy_versions SET is_active = 0 WHERE is_active = 1;")
-                conn.execute("UPDATE policy_versions SET is_active = 1 WHERE edition_id = ?", (edition_id,))
+                conn.execute("UPDATE policy_versions SET is_active = 1, is_valid = 1 WHERE edition_id = ?", (edition_id,))
                 conn.execute("COMMIT;")
             except Exception:
                 try:
@@ -410,3 +537,229 @@ class RaceSQLiteStore:
             }
             for r in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Race leaderboard builds (policy-pinned, rollback-adjudicated)
+    # ------------------------------------------------------------------
+
+    def insert_race_board(
+        self,
+        board_id: str,
+        scope_key: str,
+        status: str,
+        policy_edition: str,
+        config_hash: str,
+        sample_fingerprint: str,
+        delivery_verdict: str = "SERVE",
+        edition_valid: bool = True,
+    ) -> None:
+        """Open or insert a leaderboard build row before computation starts."""
+        now_ts = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO race_boards(
+                    board_id, scope_key, status, policy_edition, config_hash, edition_valid,
+                    delivery_verdict, sample_fingerprint, replaced_by_board_id,
+                    adjudication_reason, created_at, finalized_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL)
+                """,
+                (
+                    board_id,
+                    scope_key,
+                    status,
+                    policy_edition,
+                    config_hash,
+                    1 if edition_valid else 0,
+                    delivery_verdict,
+                    sample_fingerprint,
+                    now_ts,
+                ),
+            )
+
+    def replace_board_rows(self, board_id: str, rows: Sequence[dict[str, Any]]) -> None:
+        """Atomically replace the ordered score rows of a board."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM race_board_rows WHERE board_id = ?;", (board_id,))
+            conn.executemany(
+                """
+                INSERT INTO race_board_rows(
+                    board_id, rank_position, race_id, distance_tier,
+                    pace_score, urgency_score, fatigue_score, fused_score,
+                    policy_edition, config_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        board_id,
+                        int(r["rank_position"]),
+                        str(r["race_id"]),
+                        str(r["distance_tier"]),
+                        float(r["pace_score"]),
+                        float(r["urgency_score"]),
+                        float(r["fatigue_score"]),
+                        float(r["fused_score"]),
+                        str(r["policy_edition"]),
+                        str(r["config_hash"]),
+                    )
+                    for r in rows
+                ],
+            )
+
+    def finalize_race_board(
+        self,
+        board_id: str,
+        status: str,
+        delivery_verdict: str,
+        edition_valid: bool,
+        adjudication_reason: str | None = None,
+    ) -> None:
+        """Mark a board finalized and record its delivery adjudication outcome."""
+        now_ts = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE race_boards
+                SET status = ?, delivery_verdict = ?, edition_valid = ?,
+                    adjudication_reason = ?, finalized_at = ?
+                WHERE board_id = ?;
+                """,
+                (status, delivery_verdict, 1 if edition_valid else 0, adjudication_reason, now_ts, board_id),
+            )
+
+    def update_board_delivery(
+        self,
+        board_id: str,
+        status: str,
+        delivery_verdict: str,
+        edition_valid: bool,
+        adjudication_reason: str | None = None,
+        replaced_by_board_id: str | None = None,
+    ) -> None:
+        """Update lifecycle/delivery fields of an existing board (rollback adjudication or recompute)."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE race_boards
+                SET status = ?, delivery_verdict = ?, edition_valid = ?,
+                    adjudication_reason = COALESCE(?, adjudication_reason),
+                    replaced_by_board_id = COALESCE(?, replaced_by_board_id)
+                WHERE board_id = ?;
+                """,
+                (
+                    status,
+                    delivery_verdict,
+                    1 if edition_valid else 0,
+                    adjudication_reason,
+                    replaced_by_board_id,
+                    board_id,
+                ),
+            )
+
+    def _board_row_to_dict(self, row: sqlite3.Row, include_rows: bool) -> dict[str, Any]:
+        payload = {
+            "board_id": row["board_id"],
+            "scope_key": row["scope_key"],
+            "status": row["status"],
+            "policy_edition": row["policy_edition"],
+            "config_hash": row["config_hash"],
+            "edition_valid": bool(row["edition_valid"]),
+            "delivery_verdict": row["delivery_verdict"],
+            "created_at": row["created_at"],
+            "finalized_at": row["finalized_at"],
+            "sample_fingerprint": row["sample_fingerprint"],
+            "replaced_by_board_id": row["replaced_by_board_id"],
+            "adjudication_reason": row["adjudication_reason"],
+        }
+        if include_rows:
+            with self._connect() as conn:
+                rr = conn.execute(
+                    """
+                    SELECT board_id, rank_position, race_id, distance_tier,
+                           pace_score, urgency_score, fatigue_score, fused_score,
+                           policy_edition, config_hash
+                    FROM race_board_rows WHERE board_id = ? ORDER BY rank_position ASC;
+                    """,
+                    (row["board_id"],),
+                ).fetchall()
+            payload["rows"] = [dict(r) for r in rr]
+        return payload
+
+    def get_race_board(self, board_id: str, include_rows: bool = True) -> dict[str, Any] | None:
+        """Fetch a single leaderboard build (optionally with its ordered rows)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM race_boards WHERE board_id = ?;",
+                (board_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._board_row_to_dict(row, include_rows)
+
+    def list_race_boards(
+        self,
+        scope_key: str | None = None,
+        policy_edition: str | None = None,
+        include_rows: bool = False,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """List leaderboard builds filtered by scope and/or policy edition, newest first."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if scope_key is not None:
+            clauses.append("scope_key = ?")
+            params.append(scope_key)
+        if policy_edition is not None:
+            clauses.append("policy_edition = ?")
+            params.append(policy_edition)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(int(limit))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM race_boards{where} ORDER BY rowid DESC LIMIT ?;",
+                params,
+            ).fetchall()
+        return [self._board_row_to_dict(r, include_rows) for r in rows]
+
+    def latest_race_board(self, scope_key: str, include_rows: bool = True) -> dict[str, Any] | None:
+        """Fetch the most recently created board for a scope regardless of status."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM race_boards WHERE scope_key = ? ORDER BY rowid DESC LIMIT 1;",
+                (scope_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._board_row_to_dict(row, include_rows)
+
+    def latest_deliverable_board(self, scope_key: str, include_rows: bool = True) -> dict[str, Any] | None:
+        """Fetch the newest finalized board for a scope whose pinned edition is still valid."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM race_boards
+                WHERE scope_key = ? AND status = 'PUBLISHED' AND edition_valid = 1
+                ORDER BY rowid DESC LIMIT 1;
+                """,
+                (scope_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._board_row_to_dict(row, include_rows)
+
+    def list_in_flight_boards(self) -> list[dict[str, Any]]:
+        """List boards whose computation was open when an emergency rollback landed."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM race_boards WHERE status = 'IN_FLIGHT' ORDER BY rowid ASC;"
+            ).fetchall()
+        return [self._board_row_to_dict(r, include_rows=False) for r in rows]
+
+    def list_boards_for_edition(self, policy_edition: str) -> list[dict[str, Any]]:
+        """List every board pinned to a given policy edition."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM race_boards WHERE policy_edition = ? ORDER BY rowid ASC;",
+                (policy_edition,),
+            ).fetchall()
+        return [self._board_row_to_dict(r, include_rows=False) for r in rows]
