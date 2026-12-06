@@ -1,0 +1,57 @@
+{
+  "edition_id": "ed-2026-spring-v1",
+  "calibration_temperature": 1.25,
+  "ood_energy_threshold": -1.2,
+  "cutoff_half_life_hours": 48.0,
+  "cutoff_max_boost": 2.5,
+  "cutoff_surge_threshold_hours": 24.0,
+  "cutoff_surge_multiplier": 1.35,
+  "sliding_window_size": 4,
+  "max_per_tier_in_window": 2,
+  "mmr_lambda": 0.68,
+  "tier_weights": {
+    "Full 42k": 0.35,
+    "Half 21k": 0.35,
+    "10k": 0.15,
+    "Trail 50k": 0.15
+  },
+  "tier_caps": {
+    "Full 42k": 6,
+    "Half 21k": 6,
+    "10k": 4,
+    "Trail 50k": 4
+  },
+  "fatigue_decay_rate": 0.35,
+  "min_propensity": 0.08,
+  "fusion_weights": {
+    "utility": 0.55,
+    "urgency": 0.30,
+    "fatigue": -0.15
+  },
+  "organizer_rules": [
+    {
+      "rule_id": "R-MED-SAFETY-01",
+      "target_key": "org_trail_alpine",
+      "priority": 10,
+      "action": "CAP",
+      "cap_value": 2,
+      "reason": "Mountain medical station ceiling"
+    },
+    {
+      "rule_id": "R-CITY-HOST-02",
+      "target_key": "org_metro_athletics",
+      "priority": 20,
+      "action": "CAP",
+      "cap_value": 3,
+      "reason": "Municipal road-closure permit cap"
+    },
+    {
+      "rule_id": "R-SPONSOR-FLOOR-03",
+      "target_key": "org_metro_athletics",
+      "priority": 40,
+      "action": "CAP",
+      "cap_value": 5,
+      "reason": "Commercial sponsor expansion request"
+    }
+  ]
+}

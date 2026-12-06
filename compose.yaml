@@ -1,0 +1,12 @@
+services:
+  marathon-race-rank:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${PORT:-18610}:8000"
+    environment:
+      MARATHON_DB_PATH: ${MARATHON_DB_PATH:-/tmp/marathon_race_rank/state.sqlite3}
+      MARATHON_CONFIG_PATH: ${MARATHON_CONFIG_PATH:-/app/configs/policy.json}
+      MARATHON_LOG_LEVEL: ${MARATHON_LOG_LEVEL:-INFO}
+    restart: unless-stopped

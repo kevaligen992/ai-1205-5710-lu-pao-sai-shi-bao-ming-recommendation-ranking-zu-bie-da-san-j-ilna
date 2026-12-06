@@ -1,0 +1,60 @@
+{
+  "profiles": [
+    {
+      "runner_id": "runner-bq-elite",
+      "target_distance_km": 42.195,
+      "weekly_mileage_km": 92.0,
+      "pb_marathon_min": 168.0,
+      "pb_half_min": 79.0,
+      "elevation_tolerance_m": 350.0,
+      "preferred_tiers": ["Full 42k", "Half 21k"],
+      "calibration_temperature": 1.15
+    },
+    {
+      "runner_id": "runner-half-chaser",
+      "target_distance_km": 21.0975,
+      "weekly_mileage_km": 42.0,
+      "pb_marathon_min": 228.0,
+      "pb_half_min": 96.0,
+      "elevation_tolerance_m": 250.0,
+      "preferred_tiers": ["Half 21k", "10k"],
+      "calibration_temperature": 1.25
+    },
+    {
+      "runner_id": "runner-mountain-trail",
+      "target_distance_km": 50.0,
+      "weekly_mileage_km": 74.0,
+      "pb_marathon_min": 210.0,
+      "pb_half_min": 95.0,
+      "elevation_tolerance_m": 2400.0,
+      "preferred_tiers": ["Trail 50k", "Full 42k"],
+      "calibration_temperature": 1.30
+    },
+    {
+      "runner_id": "runner-city-10k",
+      "target_distance_km": 10.0,
+      "weekly_mileage_km": 24.0,
+      "pb_marathon_min": 265.0,
+      "pb_half_min": 118.0,
+      "elevation_tolerance_m": 120.0,
+      "preferred_tiers": ["10k", "Half 21k"],
+      "calibration_temperature": 1.25
+    }
+  ],
+  "policy_editions": [
+    {
+      "edition_id": "ed-2026-autumn-v2",
+      "updates": {
+        "cutoff_half_life_hours": 24.0,
+        "cutoff_max_boost": 3.2,
+        "mmr_lambda": 0.62,
+        "tier_weights": {
+          "Full 42k": 0.40,
+          "Half 21k": 0.30,
+          "10k": 0.15,
+          "Trail 50k": 0.15
+        }
+      }
+    }
+  ]
+}

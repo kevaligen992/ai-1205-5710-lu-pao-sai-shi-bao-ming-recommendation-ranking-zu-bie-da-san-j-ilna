@@ -1,0 +1,108 @@
+{
+  "scenarios": [
+    {
+      "scenario_id": "ood_and_boundary_cutoff_mix",
+      "now_utc": "2026-04-01T12:00:00Z",
+      "top_k": 5,
+      "runner": {
+        "runner_id": "runner-edge-01",
+        "target_distance_km": 21.0975,
+        "weekly_mileage_km": 40.0,
+        "pb_marathon_min": 218.0,
+        "pb_half_min": 97.0,
+        "elevation_tolerance_m": 300.0,
+        "preferred_tiers": ["Half 21k", "10k"],
+        "calibration_temperature": 1.25
+      },
+      "candidates": [
+        {
+          "race_id": "ood-swim-01",
+          "title": "Qiandao Open-Water Swim 5K",
+          "city": "Hangzhou",
+          "organizer_id": "org_aqua",
+          "sport_type": "open_water_swimming",
+          "distance_tier": "10k",
+          "distance_km": 5.0,
+          "elevation_gain_m": 0.0,
+          "pb_qualifying_min": 90.0,
+          "reg_open_utc": "2026-03-20T00:00:00Z",
+          "reg_close_utc": "2026-04-02T00:00:00Z"
+        },
+        {
+          "race_id": "ood-cycling-02",
+          "title": "Hainan GranFondo Cycling 120K",
+          "city": "Haikou",
+          "organizer_id": "org_velo",
+          "sport_type": "road_cycling",
+          "distance_tier": "Trail 50k",
+          "distance_km": 120.0,
+          "elevation_gain_m": 900.0,
+          "pb_qualifying_min": 240.0,
+          "reg_open_utc": "2026-03-20T00:00:00Z",
+          "reg_close_utc": "2026-04-02T00:00:00Z"
+        },
+        {
+          "race_id": "exact-close-03",
+          "title": "Exact Close Boundary Half",
+          "city": "Nanjing",
+          "organizer_id": "org_river_run",
+          "sport_type": "half_marathon",
+          "distance_tier": "Half 21k",
+          "distance_km": 21.0975,
+          "elevation_gain_m": 60.0,
+          "pb_qualifying_min": 100.0,
+          "reg_open_utc": "2026-03-20T00:00:00Z",
+          "reg_close_utc": "2026-04-01T12:00:00Z"
+        },
+        {
+          "race_id": "exact-open-04",
+          "title": "Exact Open Boundary Half (TZ +08:00)",
+          "city": "Suzhou",
+          "organizer_id": "org_lake_sports",
+          "sport_type": "half_marathon",
+          "distance_tier": "Half 21k",
+          "distance_km": 21.0975,
+          "elevation_gain_m": 50.0,
+          "pb_qualifying_min": 102.0,
+          "reg_open_utc": "2026-04-01T20:00:00+08:00",
+          "reg_close_utc": "2026-04-02T20:00:00+08:00"
+        },
+        {
+          "race_id": "valid-10k-05",
+          "title": "Shanghai Century Park 10K",
+          "city": "Shanghai",
+          "organizer_id": "org_metro_athletics",
+          "sport_type": "10k_road",
+          "distance_tier": "10k",
+          "distance_km": 10.0,
+          "elevation_gain_m": 18.0,
+          "pb_qualifying_min": 48.0,
+          "reg_open_utc": "2026-03-25T00:00:00Z",
+          "reg_close_utc": "2026-04-01T18:00:00Z",
+          "historical_slot": 7,
+          "historical_propensity": 0.20,
+          "prior_exposures": 0
+        }
+      ],
+      "relevance_map": {
+        "exact-open-04": 2.0,
+        "valid-10k-05": 3.0
+      }
+    },
+    {
+      "scenario_id": "empty_candidate_pool_safe_metrics",
+      "now_utc": "2026-04-01T12:00:00Z",
+      "top_k": 5,
+      "runner": {
+        "runner_id": "runner-empty-02",
+        "target_distance_km": 42.195,
+        "weekly_mileage_km": 50.0,
+        "pb_marathon_min": 210.0,
+        "pb_half_min": 95.0,
+        "elevation_tolerance_m": 300.0
+      },
+      "candidates": [],
+      "relevance_map": {}
+    }
+  ]
+}
